@@ -191,7 +191,7 @@ class Agent:
     async def _verify_goal(
             self,
             *,
-            query_instruction: str,
+            query_instruction: Any,
             results: list[Any],
             old_memory: str | None = None,
             pipe_id: str | None = None,
@@ -202,10 +202,21 @@ class Agent:
             results = f"output_context:\n{old_memory}\n\n{results}"
             logger.debug(f'Updated Output Context with old memory : {results}')
 
+
+        #Convert structured query into JSON string for LLM prompt
+        if isinstance(query_instruction, (dict, list)):
+            query_instruction_text = json.dumps(
+                query_instruction,
+                ensure_ascii=False,
+                default=str
+            )
+        else:
+            query_instruction_text = str(query_instruction)
+
         prompt_message = await self.prompt_template.get_messages(
             input_prompt=_GOAL_PROMPT_TEMPLATE,
             goal=self.goal,
-            query_instruction=query_instruction,
+            query_instruction=query_instruction_text,
             output_context=results,
             feedback="",
             output_format=self.output_format or "",
@@ -260,7 +271,7 @@ class Agent:
 
     async def _execute(
             self,
-            query_instruction: str,
+            query_instruction: Any,
             pre_result: str | None = None,
             previous_agent_result: Any = None,
             old_memory: list[dict] | None = None,
@@ -365,7 +376,7 @@ class Agent:
     async def _authorize(
             self,
             *,
-            query_instruction: str,
+            query_instruction: Any,
             pipe_id: str | None = None,
             conversation_id: str | None = None,
             previous_agent_result: Any = None,
@@ -432,7 +443,7 @@ class Agent:
     async def execute(
             self,
             *,
-            query_instruction: str,
+            query_instruction: Any,
             pipe_id: str | None = None,
             pre_result: str | None = None,
             previous_agent_result: Any = None,

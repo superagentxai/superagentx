@@ -182,7 +182,7 @@ class AgentXPipe:
 
     async def retrieve_memory(
             self,
-            query_instruction: str,
+            query_instruction: Any,
             conversation_id: str | None = None
     ) -> list[dict]:
         """
@@ -215,7 +215,7 @@ class AgentXPipe:
 
     async def _flow(
             self,
-            query_instruction: str,
+            query_instruction: Any,
             verify_goal: bool = True,
             conversation_id: str | None = None,
             status_callback: StatusCallback | None = None
@@ -455,7 +455,7 @@ class AgentXPipe:
     async def flow(
             self,
             *,
-            query_instruction: str = None,
+            query_instruction: Any = None,
             pre_result: list | None = None,
             run_id: str | None = None,
             verify_goal: bool = False,

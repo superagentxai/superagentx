@@ -1,7 +1,7 @@
 import inspect
 import logging
 import typing
-
+from typing import Any
 from superagentx.db_store import StorageAdapter
 from superagentx.exceptions import ToolError
 from superagentx.handler.base import BaseHandler
@@ -105,7 +105,7 @@ class Engine:
             agent_id: str | None = None,
             agent_name: str | None = None,
             pre_result: str | None = None,
-            previous_agent_result: str | None = None,
+            previous_agent_result: Any | None = None,
             old_memory: list[dict] | None = None,
             conversation_id: str | None = None,
             storage: StorageAdapter | None = None,
@@ -121,6 +121,7 @@ class Engine:
             agent_id: Optional Agent - An Optional, specific agent execution ID
             agent_name: Optional Agent - An Optional, specific agent execution name
             pre_result: Optional string to prepend to the prompt.
+            previous_agent_result: Optional
             old_memory: List of previous context (memory).
             conversation_id: Unique identifier for the conversation session.
             storage: To collect metrics and store into database for auditing purposes.
@@ -130,6 +131,7 @@ class Engine:
 
         Returns:
             A list of parsed or raw results depending on output parser.
+            :param previous_agent_result:
         """
         # Incorporate pre-result and conversation context into the prompt
         if pre_result:
