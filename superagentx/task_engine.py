@@ -170,6 +170,91 @@ class TaskEngine(BaseEngine):
 
         return _get_from_path(inner, path)
 
+    def _normalize_input_prompt(self, input_prompt: Any) -> Any:
+        """
+        Normalize orchestrator input.
+
+        Accepts:
+            - dict
+            - list
+            - JSON string
+            - plain string
+        """
+
+        if input_prompt is None:
+            return {}
+
+        if isinstance(input_prompt, (dict, list)):
+            return input_prompt
+
+        if isinstance(input_prompt, str):
+            try:
+                return json.loads(input_prompt)
+            except json.JSONDecodeError:
+                return input_prompt
+
+        return input_prompt
+
+    def _resolve_input_reference(
+            self,
+            reference: str,
+            input_data: Any
+    ) -> Any:
+        """
+        Resolve references such as:
+
+            $input
+            $input.clientId
+            $input.accountId
+            $input.cursorData
+            $input.cursorData.lastCheckedTime
+            $input.cursorData.lastFilePath
+        """
+
+        if reference == "$input":
+            return input_data
+
+        if not reference.startswith("$input."):
+            return reference
+
+        path = reference[len("$input."):]
+
+        current = input_data
+
+        # Support nested dictionary and list references
+        tokens = re.findall(r"[^.\[\]]+", path)
+
+        for token in tokens:
+            if isinstance(current, dict):
+                if token not in current:
+                    raise KeyError(
+                        f"Input reference not found: {reference}"
+                    )
+
+                current = current[token]
+
+            elif isinstance(current, list):
+                if not token.isdigit():
+                    raise KeyError(
+                        f"Invalid list index in reference: {reference}"
+                    )
+
+                index = int(token)
+
+                if index >= len(current):
+                    raise IndexError(
+                        f"List index out of range: {reference}"
+                    )
+
+                current = current[index]
+
+            else:
+                raise KeyError(
+                    f"Cannot resolve reference: {reference}"
+                )
+
+        return current
+
     def _normalize_previous_agent_result(self, result: Any) -> Dict[str, Any]:
         """
         Normalize previous agent outputs into a structure that supports:
@@ -185,6 +270,14 @@ class TaskEngine(BaseEngine):
 
         if result is None:
             return {}
+
+        if isinstance(result, str):
+            cleaned = re.sub(r"^json\s*", "", result.strip())
+            cleaned = re.sub(r"\s*$", "", cleaned)
+            try:
+                result = json.loads(cleaned)
+            except Exception:
+                pass
 
         normalized: Dict[str, Any] = {}
 
@@ -243,10 +336,14 @@ class TaskEngine(BaseEngine):
 
         return normalized
 
-    def _resolve_dynamic_params(self, params: Dict[str, Any], previous_agent_result: Optional[Any] = None) -> Dict[str, Any]:
+    def _resolve_dynamic_params(self,
+                                params: Dict[str, Any],
+                                previous_agent_result: Optional[Any] = None,
+                                input_prompt: Optional[Any] = None,
+                                ) -> Dict[str, Any]:
         """Resolve $prev and $prev_result references recursively."""
         normalized_agent_result = self._normalize_previous_agent_result(previous_agent_result)
-
+        input_data = self._normalize_input_prompt(input_prompt)
         def _resolve_prev_result_reference(expr: str) -> Any:
             if expr == "$prev_result":
                 return normalized_agent_result
@@ -268,6 +365,30 @@ class TaskEngine(BaseEngine):
                 logger.error(f"Error while resolving previous result reference: {e}")
 
             return _get_from_path(current, path)
+
+        def resolve_input_values(value: Any) -> Any:
+
+            if isinstance(value, dict):
+                return {
+                    key: resolve_input_values(val)
+                    for key, val in value.items()
+                }
+
+            if isinstance(value, list):
+                return [
+                    resolve_input_values(item)
+                    for item in value
+                ]
+
+            if isinstance(value, str) and value.startswith("$input"):
+                return self._resolve_input_reference(
+                    value,
+                    input_data
+                )
+
+            return value
+
+        params = resolve_input_values(params)
 
         def _resolve_string(val: str) -> Any:
             if PREV_RESULT_RE.fullmatch(val):
@@ -305,43 +426,128 @@ class TaskEngine(BaseEngine):
     # ----------------------------------------------------
     # Method Execution
     # ----------------------------------------------------
-    async def _execute_method(self, method_name: str, params: Dict[str, Any], previous_agent_result: Optional[Any] = None) -> Dict[str, Any]:
+#     async def _execute_method(self,
+#                               method_name: str,
+#                               params: Dict[str, Any],
+#                               previous_agent_result: Optional[Any] = None,
+#                               input_prompt: Any = None
+# ) -> Dict[str, Any]:
+#         """Execute a single handler or tool method."""
+#         self._ensure_step_limit()
+#         self.n_steps += 1
+#
+#         func = self.tools.get(method_name) or getattr(self.handler, method_name, None)
+#
+#         if func is None:
+#             result = {method_name: {"success": False, "error": f"Method `{method_name}` not found"}}
+#             self.last_result = result
+#             return result
+#
+#         params = self._resolve_dynamic_params(params=params or {},
+#                                               previous_agent_result=previous_agent_result,
+#                                               input_prompt=input_prompt)
+#         try:
+#             if inspect.iscoroutinefunction(func):
+#                 output = await func(**params)
+#             else:
+#                 output = await asyncio.to_thread(func, **params)
+#
+#             result = {method_name: {"success": True, "result": output}}
+#         except Exception as e:
+#             result = {
+#                 method_name: {
+#                     "success": False,
+#                     "error": str(e),
+#                     "traceback": traceback.format_exc(),
+#                 }
+#             }
+#
+#         self.results.append(result)
+#         self.last_result = result
+#         return result
+
+    async def _execute_method(
+            self,
+            method_name: str,
+            params: Dict[str, Any],
+            previous_agent_result: Optional[Any] = None,
+            input_prompt: Any = None
+    ) -> Dict[str, Any]:
         """Execute a single handler or tool method."""
+
         self._ensure_step_limit()
         self.n_steps += 1
 
-        func = self.tools.get(method_name) or getattr(self.handler, method_name, None)
+        func = self.tools.get(method_name) or getattr(
+            self.handler, method_name, None
+        )
 
         if func is None:
-            result = {method_name: {"success": False, "error": f"Method `{method_name}` not found"}}
+            result = {
+                method_name: {
+                    "success": False,
+                    "error": f"Method `{method_name}` not found"
+                }
+            }
+            self.results.append(result)
             self.last_result = result
             return result
 
-        params = self._resolve_dynamic_params(params=params or {}, previous_agent_result=previous_agent_result)
         try:
-            if inspect.iscoroutinefunction(func):
-                output = await func(**params)
-            else:
-                output = await asyncio.to_thread(func, **params)
+            resolved_params = self._resolve_dynamic_params(
+                params=params or {},
+                previous_agent_result=previous_agent_result,
+                input_prompt=input_prompt
+            )
 
-            result = {method_name: {"success": True, "result": output}}
+            logger.info(
+                "[TaskEngine] Resolved parameters: %s",
+                {
+                    key: {
+                        "value": value,
+                        "type": type(value).__name__
+                    }
+                    for key, value in resolved_params.items()
+                }
+        )
+
+            if inspect.iscoroutinefunction(func):
+                output = await func(**resolved_params)
+            else:
+                output = await asyncio.to_thread(
+                    func, **resolved_params
+                )
+
+            result = {
+                method_name: {
+                    "success": True,
+                    "result": output
+                }
+            }
+
         except Exception as e:
             result = {
                 method_name: {
                     "success": False,
                     "error": str(e),
-                    "traceback": traceback.format_exc(),
+                    "traceback": traceback.format_exc()
                 }
             }
 
         self.results.append(result)
         self.last_result = result
+
         return result
 
     # ----------------------------------------------------
     # Parallel Execution (auto-map + success/failure grouping)
     # ----------------------------------------------------
-    async def _run_parallel(self, parallel_steps: List[Dict[str, Any]], previous_agent_result: Optional[Any] = None) -> None:
+    async def _run_parallel(
+            self,
+            parallel_steps: List[Dict[str, Any]],
+            previous_agent_result: Optional[Any] = None,
+            input_prompt: Any = None
+    ) -> None:
         """Run multiple steps concurrently using asyncio.gather."""
         tasks = []
         method_names = []
@@ -351,7 +557,11 @@ class TaskEngine(BaseEngine):
                 raise ValueError(f"Invalid parallel step: {step}")
             name, params = next(iter(step.items()))
             method_names.append(name)
-            tasks.append(self._execute_method(method_name=name, params=params, previous_agent_result=previous_agent_result))
+            tasks.append(self._execute_method(
+                method_name=name,
+                params=params,
+                previous_agent_result=previous_agent_result,
+            input_prompt=input_prompt))
 
         batch = await asyncio.gather(*tasks)
 
@@ -385,18 +595,26 @@ class TaskEngine(BaseEngine):
     # ----------------------------------------------------
     # Sequential Execution
     # ----------------------------------------------------
-    async def _run_sequence(self, steps: List[Dict[str, Any]], previous_agent_result: Optional[Any] = None) -> None:
+    async def _run_sequence(self,
+                            steps: List[Dict[str, Any]],
+                            previous_agent_result: Optional[Any] = None,
+                            input_prompt: Any = None
+                            ) -> None:
         """Run steps one after another."""
         for step in steps:
             if not isinstance(step, dict) or len(step) != 1:
                 raise ValueError(f"Invalid sequence step: {step}")
             name, params = next(iter(step.items()))
-            await self._execute_method(method_name=name, params=params, previous_agent_result=previous_agent_result)
+            await self._execute_method(method_name=name,
+                                       params=params,
+                                       previous_agent_result=previous_agent_result,
+                                       input_prompt=input_prompt
+            )
 
     # ----------------------------------------------------
     # Main Execution
     # ----------------------------------------------------
-    async def _execute(self, task_agent_input: Optional[Any] = None, pre_result: Optional[Any] = None) -> List[Dict[str, Any]]:
+    async def _execute(self, task_agent_input: Optional[Any] = None, pre_result: Optional[Any] = None, input_prompt: Any = None) -> List[Dict[str, Any]]:
         """Core execution loop for code and instructions."""
         if self.code:
             if self.safe_mode:
@@ -420,9 +638,17 @@ class TaskEngine(BaseEngine):
 
         for step in self.instructions:
             if isinstance(step, list):
-                await self._run_parallel(parallel_steps=step, previous_agent_result=task_agent_input)
+                await self._run_parallel(
+                    parallel_steps=step,
+                    previous_agent_result=task_agent_input,
+                    input_prompt=input_prompt
+                )
             elif isinstance(step, dict):
-                await self._run_sequence(steps=[step], previous_agent_result=task_agent_input)
+                await self._run_sequence(
+                    steps=[step],
+                    previous_agent_result=task_agent_input,
+                    input_prompt=input_prompt
+                )
             else:
                 raise ValueError(f"Invalid instruction step: {step}")
         return self.results
@@ -436,12 +662,12 @@ class TaskEngine(BaseEngine):
     )
     async def start(
             self,
-            input_prompt: str | None = None,
+            input_prompt: Any | None = None,
             pipe_id: str | None = None,
             agent_id: str | None = None,
             agent_name: str | None = None,
             pre_result: str | None = None,
-            previous_agent_result: str | None = None,
+            previous_agent_result: Any | None = None,
             storage: StorageAdapter | None = None,
             old_memory: List[dict] | None = None,
             conversation_id: str | None = None,
@@ -462,5 +688,5 @@ class TaskEngine(BaseEngine):
         self.n_steps = 0
 
         self._validate_instructions_type()
-
-        return await self._execute(task_agent_input=previous_agent_result, pre_result=pre_result)
+        print(f"Task Engine {previous_agent_result}")
+        return await self._execute(task_agent_input=previous_agent_result, pre_result=pre_result,input_prompt=input_prompt)
