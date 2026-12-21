@@ -407,6 +407,7 @@ class AgentXDag:
     async def execute(
             self,
             run_id: str,
+            execution_id: str | None = None,
             verify_goal: bool = True,
             conversation_id: str | None = None,
             initial_ctx: Optional[Dict[str, Any]] = None,
@@ -551,6 +552,7 @@ class AgentXDag:
                                 pipe_id=self.pipe_id,
                                 conversation_id=conversation_id,
                                 previous_agent_result=previous_agent_result,
+                                execution_id=execution_id
                             )
 
                         except PermissionError as ex:
@@ -576,9 +578,15 @@ class AgentXDag:
 
                             break
 
+                        decision_name = (
+                            policy_decision.get("decision")
+                            if isinstance(policy_decision, dict)
+                            else getattr(policy_decision, "decision", None)
+                        )
+
                         policy_requires_approval = (
-                                policy_decision is not None
-                                and policy_decision.decision == APPROVE
+                            policy_decision is not None
+                            and decision_name == APPROVE
                         )
 
                         if policy_requires_approval:
@@ -609,6 +617,8 @@ class AgentXDag:
 
                         checkpoint.approval_node = node
                         checkpoint.approval_status = WAITING
+                        checkpoint.approval_stage = "INPUT"
+                        checkpoint.approval_result = None
                         checkpoint.goal_results = goal_results
 
                         logger.info(
@@ -676,6 +686,10 @@ class AgentXDag:
                             storage=self.storage,
                             status_callback=status_callback,
                             approval_granted=approval_granted,
+                            # DAG already authorized this node above. Prevent
+                            # Agent.execute() from calling the Gateway twice.
+                            policy_authorized=not approval_granted,
+                            execution_id=execution_id
 
                         )
                     )
@@ -720,20 +734,85 @@ class AgentXDag:
 
                     self._unblock_children(node, runtime_indegree, ready_queue)
                 except (Exception, StopSuperAgentX) as e:
-                    # 7. Granular Node Isolation and Containment Handling
+                    # Agent._review_output raises StopSuperAgentX with a
+                    # GoalResult marked WAITING when external output approval
+                    # is required. Convert that signal into a DAG checkpoint
+                    # instead of treating it as a node failure.
+                    pending_result = getattr(e, "goal_result", None)
+                    pending_status = (
+                        getattr(pending_result, "approved_status", None)
+                        if pending_result is not None
+                        else None
+                    )
+
+                    if pending_result is not None and str(pending_status).upper() == WAITING:
+                        states[node] = NodeState.WAITING_FOR_APPROVAL
+                        results[node] = pending_result
+
+                        checkpoint.approval_node = node
+                        checkpoint.approval_status = WAITING
+                        checkpoint.approval_stage = "OUTPUT"
+                        checkpoint.approval_result = pending_result
+                        checkpoint.goal_results = goal_results
+
+                        logger.info(
+                            "[OUTPUT_APPROVAL_REQUIRED] "
+                            "run_id=%s node=%s; preserving generated output",
+                            run_id,
+                            node,
+                        )
+
+                        # Stop other in-flight work so the workflow can be
+                        # resumed from a consistent checkpoint. Do not mark
+                        # those nodes failed; they can be scheduled again.
+                        for active_task, active_node in list(tasks.items()):
+                            active_task.cancel()
+                            if states.get(active_node) == NodeState.RUNNING:
+                                states[active_node] = NodeState.PENDING
+
+                        if tasks:
+                            await asyncio.gather(
+                                *tasks.keys(),
+                                return_exceptions=True,
+                            )
+                            tasks.clear()
+
+                        await self._emit_checkpoint(
+                            checkpoint=checkpoint,
+                            run_id=run_id,
+                            node=node,
+                            status_callback=status_callback,
+                        )
+
+                        # Return immediately: the Controller/UI must approve
+                        # this exact output before downstream nodes continue.
+                        return checkpoint
+
+                    # Ordinary execution errors and policy denials remain
+                    # failures; they are never converted into approvals.
                     states[node] = NodeState.FAILED
-                    results[node] = getattr(e, "goal_result", f"Error structural exception trace: {str(e)}")
+                    results[node] = (
+                        pending_result
+                        if pending_result is not None
+                        else f"Error structural exception trace: {str(e)}"
+                    )
                     await self._emit_checkpoint(
                         checkpoint=checkpoint,
                         run_id=run_id,
                         node=node,
                         status_callback=status_callback,
                     )
-                    logger.error(f" Execution crash localized on Node identity marker [{node}]: {e}")
+                    logger.error(
+                        "Execution crash localized on Node identity marker [%s]: %s",
+                        node,
+                        e,
+                    )
 
                     if self.stop_on_node_failure:
                         logger.critical(
-                            " 'stop_on_node_failure' flag active. Launching immediate global framework shutdown pipeline sequence.")
+                            "'stop_on_node_failure' flag active. "
+                            "Launching immediate global framework shutdown."
+                        )
                         abort_pipeline = True
                         break
 
@@ -770,42 +849,75 @@ class AgentXDag:
             *,
             checkpoint: dict,
             conversation_id: str | None = None,
+            execution_id: str | None = None,
             status_callback: Optional[StatusCallback] = None,
-    ) -> Dict[str, NodeState]:
-
-        checkpoint_model = RunCheckpoint.model_validate(
-            checkpoint
-        )
+    ) -> RunCheckpoint:
+        checkpoint_model = RunCheckpoint.model_validate(checkpoint)
 
         if checkpoint_model.run_id != run_id:
             raise ValueError(
                 "run_id does not match checkpoint.run_id"
             )
 
-        if checkpoint_model.approval_status != "APPROVED":
+        if checkpoint_model.approval_status != APPROVED:
             raise ValueError(
                 f"Workflow is not approved for run_id={run_id}"
             )
 
         node = checkpoint_model.approval_node
-
         if not node:
             raise ValueError(
                 f"Approved node missing for run_id={run_id}"
             )
 
+        approval_stage = (
+            getattr(checkpoint_model, "approval_stage", None) or "INPUT"
+        ).upper()
+
         logger.info(
-            "Resuming run_id=%s node=%s",
+            "Resuming run_id=%s node=%s approval_stage=%s",
             run_id,
             node,
+            approval_stage,
         )
 
-        checkpoint_model.states[node] = NodeState.PENDING
+        if approval_stage == "OUTPUT":
+            # The Agent already generated this output and evaluated its
+            # output policy once. Approval resumes the DAG using the cached
+            # result; it must not execute the Agent or evaluate the policy
+            # a second time.
+            approved_output = getattr(
+                checkpoint_model,
+                "approval_result",
+                None,
+            )
+            if approved_output is None:
+                approved_output = checkpoint_model.results.get(node)
+
+            if approved_output is None:
+                raise ValueError(
+                    "Approved output is missing from checkpoint; "
+                    "cannot safely resume without re-executing the Agent."
+                )
+
+            checkpoint_model.results[node] = approved_output
+            checkpoint_model.states[node] = NodeState.COMPLETED
+            checkpoint_model.approval_node = None
+            checkpoint_model.approval_status = None
+            checkpoint_model.approval_stage = None
+            checkpoint_model.approval_result = None
+
+        else:
+            # Input approval: rerun the node, but execute() recognizes the
+            # APPROVED status for this node and skips pre-authorization.
+            checkpoint_model.states[node] = NodeState.PENDING
+            checkpoint_model.approval_stage = "INPUT"
 
         return await self.execute(
             run_id=run_id,
             checkpoint=checkpoint_model,
             conversation_id=conversation_id,
+            execution_id=execution_id,
             status_callback=status_callback,
         )
 
@@ -822,5 +934,9 @@ class AgentXDag:
         for node, state in checkpoint_model.states.items():
             if state == NodeState.WAITING_FOR_APPROVAL:
                 checkpoint_model.states[node] = NodeState.FAILED
+
+        checkpoint_model.approval_node = None
+        checkpoint_model.approval_stage = None
+        checkpoint_model.approval_result = None
 
         return checkpoint_model.states

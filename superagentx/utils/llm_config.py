@@ -16,6 +16,7 @@ class LLMType(str, Enum):
     LITELLM = 'litellm'
     ROUTEWAY = 'routeway'
     CUSTOM = 'custom'
+    SUPERAGENTX_GATEWAY = 'superagentx-gateway'
 
     @classmethod
     def has_member_key(cls, key):

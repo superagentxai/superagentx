@@ -26,3 +26,8 @@ class RunCheckpoint(BaseModel):
 
     approval_node: str | None = None
     approval_status: str | None = None
+    # Distinguishes input approval from output approval.
+    approval_stage: str | None = None
+
+    # Preserves the generated output while awaiting approval.
+    approval_result: Any = None

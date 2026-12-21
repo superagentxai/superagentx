@@ -6,17 +6,13 @@ from json import JSONDecodeError
 from typing import Literal, Any
 
 from superagentx.browser_engine import BrowserEngine
-from superagentx.channels.base import HumanApprovalChannel
-from superagentx.channels.console_channel import ConsoleApprovalChannel
-from superagentx.constants import SEQUENCE, PARALLEL, APPROVE, APPROVED, DENY, REJECTED, WAITING, COMPLETED
+from superagentx.constants import SEQUENCE, PARALLEL, APPROVE, DENY, WAITING, COMPLETED
 from superagentx.db_store import StorageAdapter
 from superagentx.engine import Engine
 from superagentx.exceptions import StopSuperAgentX
 from superagentx.handler.base import BaseHandler
 from superagentx.llm import LLMClient, ChatCompletionParams
-from superagentx.policy import (
-    policy_client
-)
+from superagentx.policy import policy_client
 from superagentx.prompt import PromptTemplate
 from superagentx.result import GoalResult
 from superagentx.task_engine import TaskEngine
@@ -72,7 +68,9 @@ class Agent:
             prompt_template: PromptTemplate | None = None,
             agent_id: str | None = None,
             name: str | None = None,
-            policies: list[dict] | None = None,
+            policies: list[str] | None = None,
+            policy_ids: list[str] | None = None,
+            policy_group_ids: list[str] | None = None,
             description: str | None = None,
             engines: list[
                          Engine | BrowserEngine | TaskEngine | list[Engine | BrowserEngine | TaskEngine]] | None = None,
@@ -80,7 +78,6 @@ class Agent:
             tool_args: dict[str, Any] | None = None,
             output_format: str | None = None,
             max_retry: int = 5,
-            human_approval: HumanApprovalChannel = None,
             return_engine_result: bool = False,
             capabilities: list[str] | None = None,
             tags: list[str] | None = None
@@ -90,7 +87,7 @@ class Agent:
 
         This constructor configures an agent capable of interacting with a large
         language model (LLM), executing tasks through one or more engines, and
-        optionally invoking tools or requiring human approval during execution.
+        optionally invoking tools and enforcing governance policies during execution.
         The agent's behavior can be customized via goals, roles, prompt templates,
         and execution controls.
 
@@ -119,8 +116,6 @@ class Agent:
                 (e.g., text, JSON, or a custom schema).
             max_retry: Maximum number of retry attempts for recoverable failures
                 during execution. Defaults to 5.
-            human_approval: The channel or mechanism used to request and receive
-                human approval when enabled.
             return_engine_result: Whether to return raw engine execution results
                 instead of (or in addition to) post-processed agent output.
         """
@@ -138,11 +133,17 @@ class Agent:
         self.output_format = output_format
         self.max_retry = max_retry if max_retry >= 1 else 1
         self.return_engine_result = return_engine_result
-        self.human_approval = human_approval or ConsoleApprovalChannel()
         self.engine_result_format = ENGINE_RESULT_FORMAT
         self.capabilities = capabilities or []
         self.tags = tags or []
+
+        # `policies` is retained for backwards compatibility only. The Gateway
+        # resolves policy definitions from policy IDs / group IDs; full policy
+        # definitions must not be sent by the SDK client.
         self.policies = policies or []
+        self.policy_ids = policy_ids or []
+        self.policy_group_ids = policy_group_ids or []
+
         if self.return_engine_result:
             self.engine_result_format = """{{ reason: Set the reason for result, is_goal_satisfied: 'True' if result 
             satisfied based on the given goal. Otherwise set as 'False'. Set only 'True' or 'False' boolean. }}"""
@@ -171,11 +172,10 @@ class Agent:
             engines: One or more Engine instances to be added to the context.
                 This allows for flexibility in processing and task execution based on different capabilities
                 or configurations.
-            execute_type: The method of execution for the added engines.
-                - 'SEQUENCE': Engines are executed one after another,
+            execute_type: The method of execution of the engines.
+                - 'SEQUENCE': Engines are executed one after the other,
                   waiting for each to complete before starting the next.
-                - 'PARALLEL': All engines are executed concurrently, allowing for
-                  simultaneous processing.
+                - 'PARALLEL': All specified engines are run concurrently.
                 Default is 'SEQUENCE'.
 
         Returns:
@@ -183,49 +183,76 @@ class Agent:
         """
         if execute_type == SEQUENCE:
             self.engines += engines
-            logger.debug(f'Engine(s) added as {SEQUENCE} : {",".join([str(_engine) for _engine in engines])}')
+            logger.debug(
+                f'Engine(s) added as {SEQUENCE} : '
+                f'{",".join([str(_engine) for _engine in engines])}'
+            )
         else:
             self.engines.append(list(engines))
-            logger.debug(f'Engines added as {PARALLEL} : {",".join([str(_engine) for _engine in engines])}')
+            logger.debug(
+                f'Engines added as {PARALLEL} : '
+                f'{",".join([str(_engine) for _engine in engines])}'
+            )
 
     async def _verify_goal(
             self,
             *,
-            query_instruction: str,
+            query_instruction: Any,
             results: list[Any],
             old_memory: str | None = None,
             pipe_id: str | None = None,
-            status_callback: StatusCallback | None = None
-
+            status_callback: StatusCallback | None = None,
+            execution_id: str | None = None,
     ) -> GoalResult | None:
         if old_memory:
             results = f"output_context:\n{old_memory}\n\n{results}"
-            logger.debug(f'Updated Output Context with old memory : {results}')
+            logger.debug(
+                f'Updated Output Context with old memory : {results}'
+            )
+
+        # Convert structured query into JSON string for LLM prompt
+        if isinstance(query_instruction, (dict, list)):
+            query_instruction_text = json.dumps(
+                query_instruction,
+                ensure_ascii=False,
+                default=str
+            )
+        else:
+            query_instruction_text = str(query_instruction)
 
         prompt_message = await self.prompt_template.get_messages(
             input_prompt=_GOAL_PROMPT_TEMPLATE,
             goal=self.goal,
-            query_instruction=query_instruction,
+            query_instruction=query_instruction_text,
             output_context=results,
             feedback="",
             output_format=self.output_format or "",
             result_format=self.engine_result_format
         )
+
         chat_completion_params = ChatCompletionParams(
             messages=prompt_message
         )
+
         messages = await self.llm.achat_completion(
-            chat_completion_params=chat_completion_params
+            chat_completion_params=chat_completion_params,
+            execution_id=execution_id,
         )
-        # Callback: agent execution started
+
         if status_callback:
+            usage = getattr(messages, "usage", None)
+            if hasattr(usage, "model_dump"):
+                usage = usage.model_dump()
+            elif usage is not None and not isinstance(usage, (dict, list, str, int, float, bool)):
+                usage = str(usage)
+
             await _maybe_await(status_callback(
                 event="agent_verify_goal_usage",
                 pipe_id=pipe_id,
                 agent_id=self.agent_id,
                 agent=self.name,
                 query=query_instruction,
-                messages=messages
+                usage=usage
             ))
 
         if messages and messages.choices:
@@ -250,17 +277,17 @@ class Agent:
                             error=_msg
                         )
             return None
-        else:
-            return GoalResult(
-                name=self.name,
-                agent_id=self.agent_id,
-                error='No results found!',
-                is_goal_satisfied=False
-            )
+
+        return GoalResult(
+            name=self.name,
+            agent_id=self.agent_id,
+            error='No results found!',
+            is_goal_satisfied=False
+        )
 
     async def _execute(
             self,
-            query_instruction: str,
+            query_instruction: Any,
             pre_result: str | None = None,
             previous_agent_result: Any = None,
             old_memory: list[dict] | None = None,
@@ -268,8 +295,8 @@ class Agent:
             pipe_id: str | None = None,
             storage: StorageAdapter = None,
             conversation_id: str | None = None,
-            status_callback: StatusCallback | None = None
-
+            status_callback: StatusCallback | None = None,
+            execution_id: str | None = None,
     ) -> GoalResult:
         results = []
         params = {
@@ -281,19 +308,27 @@ class Agent:
             "agent_id": self.agent_id,
             "agent_name": self.name,
             "storage": storage,
-            "status_callback": status_callback
+            "status_callback": status_callback,
+            "execution_id": execution_id,
         }
-        if not self.engines and self.tool:  # If pass tool via Agent
-            logger.debug(f'Engine(s) is empty')
-            engine = Engine(handler=self.tool, llm=self.llm, prompt_template=self.prompt_template)
+
+        if not self.engines and self.tool:
+            logger.debug('Engine(s) is empty')
+            engine = Engine(
+                handler=self.tool,
+                llm=self.llm,
+                prompt_template=self.prompt_template
+            )
             await self.add(engine)
 
         if conversation_id:
             params["conversation_id"] = conversation_id
         async for _engines in iter_to_aiter(self.engines):
             if isinstance(_engines, list):
-                logger.debug(f'Engine(s) are executing : {",".join([str(_engine)
-                                                                    for _engine in _engines])}')
+                logger.debug(
+                    f'Engine(s) are executing : '
+                    f'{",".join([str(_engine) for _engine in _engines])}'
+                )
 
                 _res = await asyncio.gather(
                     *[
@@ -316,16 +351,23 @@ class Agent:
                 query_instruction=query_instruction,
                 old_memory=old_memory,
                 pipe_id=pipe_id,
-                status_callback=status_callback
+                status_callback=status_callback,
+                execution_id=execution_id,
             )
-            logger.debug(f"Final Goal Result :\n{final_result.model_dump()}")
+
+            logger.debug(
+                f"Final Goal Result :\n{final_result.model_dump()}"
+            )
+
             if self.return_engine_result:
                 final_result.engine_result = results
             return final_result
         else:
             engine_result = None
+
             if self.return_engine_result:
                 engine_result = results
+
             return GoalResult(
                 name=self.name,
                 agent_id=self.agent_id,
@@ -336,22 +378,6 @@ class Agent:
                 engine_result=engine_result
             )
 
-    async def _request_human_approval(
-            self,
-            *,
-            query: str,
-            pre_result,
-            pipe_id=None,
-            conversation_id=None
-    ) -> bool:
-        return await self.human_approval.request_approval(
-            agent_id=self.agent_id,
-            agent_name=self.name,
-            query=query,
-            pre_result=pre_result,
-            pipe_id=pipe_id,
-            conversation_id=conversation_id
-        )
 
     def to_dict(self):
         return {
@@ -365,13 +391,28 @@ class Agent:
     async def _authorize(
             self,
             *,
-            query_instruction: str,
+            query_instruction: Any,
             pipe_id: str | None = None,
             conversation_id: str | None = None,
             previous_agent_result: Any = None,
+            execution_id: str | None = None,
+
     ):
-        if not self.policies:
-            return
+        """
+        Authorize agent input through the Governance Gateway.
+
+        Only policy IDs and policy group IDs are sent. Full policy
+        definitions are resolved by the Gateway using the authenticated
+        gateway configuration.
+        """
+        if not self.policy_ids and not self.policy_group_ids:
+            if self.policies:
+                raise ValueError(
+                    "Agent policies must be configured using policy_ids or "
+                    "policy_group_ids. Full policy definitions are not accepted "
+                    "by the Governance Gateway SDK."
+                )
+            return None
 
         principal = {
             "id": self.name,
@@ -379,6 +420,10 @@ class Agent:
         }
 
         metadata = self.to_dict()
+        metadata["evaluation_stage"] = "input"
+        metadata["input"] = {
+            "query": query_instruction,
+        }
 
         if pipe_id is not None:
             metadata["pipe_id"] = pipe_id
@@ -395,7 +440,7 @@ class Agent:
                 else {"result": previous_agent_result}
             )
 
-            metadata["previous_agent"] = previous_agent
+            metadata["previous_agent_result"] = previous_agent
 
         request = {
             "source": {
@@ -405,34 +450,211 @@ class Agent:
             },
             "principal": principal,
             "query": query_instruction,
-            "policies": self.policies,
+            "policy_ids": self.policy_ids,
+            "policy_group_ids": self.policy_group_ids,
+            "execution_id": execution_id,
         }
+
+        logger.info(
+            "========== AGENT INPUT POLICY PAYLOAD ==========\n%s",
+            json.dumps(request, indent=2, default=str),
+        )
 
         decision = await policy_client.evaluate(request)
 
-        logger.info(
-            "========== AGENT POLICY PAYLOAD ==========\n%s",
-            json.dumps(request, indent=2, default=str),
+        decision_name = self._policy_response_value(
+            decision, "decision"
+        )
+
+        reason = self._policy_response_value(
+            decision, "reason"
         )
 
         logger.info(
             "Policy decision for agent=%s: %s",
             self.name,
-            decision.decision,
+            decision_name,
         )
 
-        if decision.decision == DENY:
+        if decision_name == DENY:
             raise PermissionError(
-                decision.reason or "Agent execution denied by policy."
+                reason or "Agent execution denied by policy."
             )
 
         return decision
+
+    @staticmethod
+    def _policy_response_value(
+        response: Any,
+        key: str,
+        default: Any = None
+    ) -> Any:
+        """Read a value from a dictionary or response object."""
+        if isinstance(response, dict):
+            return response.get(key, default)
+
+        return getattr(response, key, default)
+
+    @staticmethod
+    def _serialize_policy_output(value: Any) -> Any:
+        """Convert agent output into JSON-serializable data."""
+        if hasattr(value, "model_dump"):
+            try:
+                return value.model_dump(mode="json")
+            except TypeError:
+                return value.model_dump()
+
+        if isinstance(
+            value,
+            (dict, list, str, int, float, bool)
+        ) or value is None:
+            return value
+
+        return {"result": str(value)}
+
+    async def _review_output(
+        self,
+        *,
+        query_instruction: Any,
+        goal_result: GoalResult,
+        pipe_id: str | None = None,
+        conversation_id: str | None = None,
+        previous_agent_result: Any = None,
+        execution_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Review the final agent output using the Gateway's output stage.
+        """
+
+        if not self.policy_ids and not self.policy_group_ids:
+            return None
+
+        output_data = self._serialize_policy_output(goal_result)
+
+        metadata = self.to_dict()
+
+        metadata.update({
+            "evaluation_stage": "output",
+            "input": {
+                "query": query_instruction,
+            },
+            "output": output_data,
+        })
+
+        if pipe_id is not None:
+            metadata["pipe_id"] = pipe_id
+
+        if conversation_id is not None:
+            metadata["conversation_id"] = conversation_id
+
+        if previous_agent_result is not None:
+            metadata["previous_agent_result"] = (
+                self._serialize_policy_output(
+                    previous_agent_result
+                )
+            )
+
+        request = {
+            "source": {
+                "type": "agent",
+                "id": self.agent_id,
+                "metadata": metadata,
+            },
+            "principal": {
+                "id": self.name,
+                "role": "AGENT",
+            },
+            "query": json.dumps(
+                output_data,
+                ensure_ascii=False,
+                default=str
+            ),
+            "policy_ids": self.policy_ids,
+            "policy_group_ids": self.policy_group_ids,
+            "execution_id": execution_id,
+        }
+
+        logger.info(
+            "========== AGENT OUTPUT REVIEW PAYLOAD ==========\n%s",
+            json.dumps(request, indent=2, default=str),
+        )
+
+        decision = await policy_client.evaluate(request)
+
+        decision_name = self._policy_response_value(
+            decision,
+            "decision"
+        )
+
+        allowed = self._policy_response_value(
+            decision,
+            "allowed"
+        )
+
+        approval_required = bool(
+            self._policy_response_value(
+                decision,
+                "approval_required",
+                False
+            )
+        )
+
+        reason = self._policy_response_value(
+            decision,
+            "reason"
+        )
+
+        logger.info(
+            "Output policy decision for agent=%s: "
+            "decision=%s allowed=%s approval_required=%s",
+            self.name,
+            decision_name,
+            allowed,
+            approval_required,
+        )
+
+        # The Gateway's explicit `allowed` field is authoritative.
+        # An explicit allow takes precedence over an inconsistent
+        # approval flag.
+        if allowed is True:
+            return decision
+
+        if approval_required or decision_name == APPROVE:
+            # Console approval has been removed. The DAG/Controller must
+            # convert this state into an external approval checkpoint.
+            # Fail closed so an unapproved output is never returned.
+            waiting_result = GoalResult(
+                name=self.name,
+                agent_id=self.agent_id,
+                content=goal_result.content,
+                result=goal_result.result,
+                engine_result=goal_result.engine_result,
+                is_goal_satisfied=goal_result.is_goal_satisfied,
+                approved_status=WAITING,
+            )
+            raise StopSuperAgentX(
+                message=(
+                    "Agent output requires external governance approval. "
+                    "Console approval is disabled; the DAG must checkpoint "
+                    "this output and wait for Controller/UI approval. "
+                    f"Reason: {reason or 'Approval required'}"
+                ),
+                goal_result=waiting_result,
+            )
+
+        if allowed is False or decision_name == DENY:
+            raise PermissionError(
+                reason or "Agent output denied by governance policy."
+            )
+
+        return decision
+
 
     @agent_span
     async def execute(
             self,
             *,
-            query_instruction: str,
+            query_instruction: Any,
             pipe_id: str | None = None,
             pre_result: str | None = None,
             previous_agent_result: Any = None,
@@ -443,157 +665,151 @@ class Agent:
             storage: StorageAdapter = None,
             status_callback: StatusCallback | None = None,
             approval_granted: bool = False,
+            policy_authorized: bool = False,
+            execution_id: str | None = None,
     ) -> GoalResult | None:
         """
         Executes the specified query instruction to achieve a defined goal.
 
-        This method processes the `query_instruction`, potentially utilizing any
-        pre-existing results provided through the `pre_result` parameter. The execution
-        is designed to perform the necessary operations to fulfill the goal associated
-        with the instruction and return a structured result indicating the outcome.
+        This method processes the query_instruction, potentially utilizing
+        pre-existing results provided through pre_result.
 
         Args:
-            query_instruction: A string representing the instruction or query that defines the goal to be achieved.
-                This should be a clear and actionable statement that the method can execute.
-            pre_result: An optional pre-computed result or state to be used during the execution.
-                Defaults to `None` if not provided.
-            previous_agent_result: GoalResult - Previous Agent's goal result object is being sent to the next agent!
-            pipe_id: Pipe interface execution id.
-            old_memory: An optional previous context of the user's instruction
-            verify_goal: Option to enable or disable goal verification after agent execution. Default `True`
-            stop_if_goal_not_satisfied: A flag indicating whether to stop processing if the goal is not satisfied.
-                When set to True, the engine operation will halt if the defined goal is not met,
-                preventing any further actions. Defaults to False, allowing the process to continue regardless
-                of goal satisfaction.
-            conversation_id: A string representing the unique identifier of the conversation.
-            storage: An optional storage adapter to store Agentic Workflow states. This is useful, if a human
-                    approvals are enabled to wait and act after a human action is being performed.
-            status_callback: This optional status call back method helps enhance user experience to get live updates of
-                agents executions
-
-            Executes the agent with optional human approval.
-
-                Status rules:
-                    - No human approval → COMPLETED / ERROR
-                    - With human approval → APPROVED / REJECTED
+            query_instruction: Instruction defining the agent's goal.
+            pre_result: Optional pre-computed result.
+            previous_agent_result: Previous agent's result.
+            pipe_id: Pipe interface execution ID.
+            old_memory: Previous context of the user's instruction.
+            verify_goal: Enable or disable goal verification.
+            stop_if_goal_not_satisfied: Stop when the goal is not satisfied.
+            conversation_id: Unique conversation identifier.
+            storage: Storage adapter for workflow state.
+            status_callback: Callback for execution status updates.
+            approval_granted: Whether human approval was already granted.
+            policy_authorized: Whether the DAG already authorized this agent.
 
         Returns:
             GoalResult | None
-                An instance of the GoalResult class indicating the outcome of the execution. This result may include
-                details about the success or failure of the operation, along with relevant data. If the
-                execution cannot be completed or if an error occurs, the method may return `None`.
         """
 
         _goal_result = None
         approval_required = False
         policy_decision = None
+        output_authorized = False
+        output_approval_pending = False
+
+        # Engine callbacks can contain raw LLM/tool outputs. Keep those
+        # payloads private until the output policy has explicitly allowed
+        # the final GoalResult. The DAG still receives the pending output
+        # through StopSuperAgentX.goal_result and stores it in its checkpoint.
+        original_status_callback = status_callback
+
+        def _redact_unapproved_payload(value: Any) -> Any:
+            sensitive_keys = {
+                "messages",
+                "goal_result",
+                "result",
+                "content",
+                "output",
+                "response",
+                "engine_result",
+            }
+            if isinstance(value, dict):
+                return {
+                    key: _redact_unapproved_payload(item)
+                    for key, item in value.items()
+                    if key not in sensitive_keys
+                }
+            if isinstance(value, list):
+                return [_redact_unapproved_payload(item) for item in value]
+            if isinstance(value, tuple):
+                return tuple(_redact_unapproved_payload(item) for item in value)
+            return value
+
+        if original_status_callback:
+            async def _filtered_status_callback(**event_data: Any) -> Any:
+                # Do not expose intermediate model/tool output through status
+                # events. Once output policy allows the final result, normal
+                # completion events may carry that approved result.
+                if not output_authorized:
+                    event_data = _redact_unapproved_payload(event_data)
+                return await _maybe_await(original_status_callback(**event_data))
+
+            status_callback = _filtered_status_callback
 
         try:
             if not self.llm:
                 verify_goal = False
 
-            # -----------------------------------
-            # POLICY AUTHORIZATION
-            # -----------------------------------
-            # -----------------------------------
-            if not approval_granted:
+            # --------------------------------------------------
+            # INPUT POLICY AUTHORIZATION
+            # --------------------------------------------------
+
+            if not approval_granted and not policy_authorized:
                 policy_decision = await self._authorize(
                     query_instruction=query_instruction,
                     pipe_id=pipe_id,
                     conversation_id=conversation_id,
                     previous_agent_result=previous_agent_result,
+                    execution_id=execution_id,
                 )
-            else:
+
+            elif approval_granted:
                 logger.info(
                     "Skipping policy re-authorization for agent=%s "
                     "because approval_granted=True",
                     self.name,
                 )
 
+            elif policy_authorized:
+                logger.info(
+                    "Skipping policy re-authorization for agent=%s "
+                    "because the DAG already authorized it",
+                    self.name,
+                )
+
+            decision_name = self._policy_response_value(
+                policy_decision,
+                "decision"
+            )
+
             policy_requires_approval = (
-                    policy_decision is not None
-                    and policy_decision.decision == APPROVE
+                policy_decision is not None
+                and decision_name == APPROVE
             )
 
             approval_required = (
-                    not approval_granted
-                    and policy_requires_approval
+                not approval_granted
+                and policy_requires_approval
             )
 
-            # ------------------------------------------------------------------
-            # HUMAN APPROVAL (FINAL AGENT STATE)
-            # ------------------------------------------------------------------
+            # --------------------------------------------------
+            # EXTERNAL INPUT APPROVAL
+            # --------------------------------------------------
+            # Input approval is orchestrated by AgentXDag before this
+            # method is called. If a direct Agent invocation receives an
+            # APPROVE decision, do not fall back to terminal input.
             if approval_required:
-                if storage:
-                    await storage.update_pipe_status(pipe_id, "Waiting-for-Approval")
-
-                approved = await self._request_human_approval(
-                    query=query_instruction,
-                    pre_result=pre_result,
-                    pipe_id=pipe_id,
-                    conversation_id=conversation_id
+                waiting_result = GoalResult(
+                    name=self.name,
+                    agent_id=self.agent_id,
+                    content="Waiting for external input approval",
+                    is_goal_satisfied=False,
+                    approved_status=WAITING,
+                )
+                raise StopSuperAgentX(
+                    message=(
+                        "Agent input requires external governance approval. "
+                        "Console approval is disabled; use the DAG checkpoint "
+                        "and Controller/UI approval flow."
+                    ),
+                    goal_result=waiting_result,
                 )
 
-                if not approved:
-                    if storage:
-                        await storage.mark_agent_completed(
-                            pipe_id=pipe_id,
-                            agent_id=self.agent_id,
-                            agent_name=self.name,
-                            input_content=query_instruction,
-                            status=REJECTED
-                        )
-                        await storage.update_pipe_status(
-                            pipe_id,
-                            "Failed",
-                            error="Human rejected execution"
-                        )
-
-                    if status_callback:
-                        await _maybe_await(status_callback(
-                            event="human_status_rejected",
-                            pipe_id=pipe_id,
-                            agent_id=self.agent_id,
-                            agent=self.name,
-                            query=query_instruction,
-                            conversation_id=conversation_id
-                        ))
-
-                    raise StopSuperAgentX(
-                        message="Execution rejected by human approval.",
-                        goal_result=GoalResult(
-                            name=self.name,
-                            agent_id=self.agent_id,
-                            content="Rejected by human",
-                            approved_status=REJECTED,
-                            is_goal_satisfied=False
-                        )
-                    )
-
-                # Approved is FINAL agent status
-                if storage:
-                    await storage.mark_agent_completed(
-                        pipe_id=pipe_id,
-                        agent_id=self.agent_id,
-                        agent_name=self.name,
-                        input_content=query_instruction,
-                        status=APPROVED
-                    )
-                    await storage.update_pipe_status(pipe_id, "In-Progress")
-
-                if status_callback:
-                    await _maybe_await(status_callback(
-                        event="human_status_approved",
-                        pipe_id=pipe_id,
-                        agent_id=self.agent_id,
-                        agent=self.name,
-                        query=query_instruction,
-                        conversation_id=conversation_id
-                    ))
-
-            # ------------------------------------------------------------------
+            # --------------------------------------------------
             # EXECUTION START CALLBACK
-            # ------------------------------------------------------------------
+            # --------------------------------------------------
+
             if status_callback:
                 await _maybe_await(status_callback(
                     event="agent_execute_start",
@@ -604,9 +820,9 @@ class Agent:
                     conversation_id=conversation_id
                 ))
 
-            # ------------------------------------------------------------------
-            # EXECUTION LOOP
-            # ------------------------------------------------------------------
+            # --------------------------------------------------
+            # AGENT EXECUTION LOOP
+            # --------------------------------------------------
             for retry in range(1, self.max_retry + 1):
                 try:
                     if status_callback:
@@ -628,57 +844,54 @@ class Agent:
                         verify_goal=verify_goal,
                         storage=storage,
                         conversation_id=conversation_id,
-                        status_callback=status_callback
+                        status_callback=status_callback,
+                        execution_id=execution_id,
                     )
 
-                    # Store COMPLETED only when NO human approval
-                    if storage and not approval_required:
-                        await storage.mark_agent_completed(
-                            pipe_id=pipe_id,
-                            agent_id=self.agent_id,
-                            agent_name=self.name,
-                            input_content=query_instruction,
-                            goal_result=_goal_result,
-                            status=COMPLETED
-                        )
-
-                    if status_callback:
-                        await _maybe_await(status_callback(
-                            event="agent_iteration_complete",
-                            pipe_id=pipe_id,
-                            agent_id=self.agent_id,
-                            agent=self.name,
-                            retry=retry,
-                            goal_result=_goal_result,
-                            conversation_id=conversation_id
-                        ))
-
-                    if not verify_goal or _goal_result.is_goal_satisfied:
+                    # A goal that is not satisfied may be retried. Do not
+                    # evaluate output policy for intermediate results.
+                    if (
+                        verify_goal
+                        and _goal_result is not None
+                        and not _goal_result.is_goal_satisfied
+                    ):
                         if status_callback:
                             await _maybe_await(status_callback(
-                                event="agent_goal_satisfied",
+                                event="agent_iteration_complete",
                                 pipe_id=pipe_id,
                                 agent_id=self.agent_id,
                                 agent=self.name,
-                                goal_result=_goal_result,
+                                retry=retry,
                                 conversation_id=conversation_id
                             ))
-                        return _goal_result
 
-                    if stop_if_goal_not_satisfied:
-                        raise StopSuperAgentX(
-                            message="Goal not satisfied. Stopping execution.",
-                            goal_result=_goal_result
-                        )
+                        if stop_if_goal_not_satisfied:
+                            raise StopSuperAgentX(
+                                message=(
+                                    "Goal not satisfied. Stopping execution."
+                                ),
+                                goal_result=_goal_result
+                            )
+                        continue
+
+                    break
 
                 except StopSuperAgentX:
                     raise
 
-                except Exception as e:
-                    logger.exception(f"Agent `{self.name}` failed on retry {retry}: {e}")
+                except PermissionError:
+                    # Governance denial is final and must never be retried.
+                    raise
 
-                    # Store ERROR only when NO human approval
-                    if storage and not approval_required:
+                except Exception as e:
+                    logger.exception(
+                        "Agent `%s` failed on retry %s: %s",
+                        self.name,
+                        retry,
+                        e,
+                    )
+
+                    if storage:
                         await storage.mark_agent_completed(
                             pipe_id=pipe_id,
                             agent_id=self.agent_id,
@@ -699,13 +912,76 @@ class Agent:
                             conversation_id=conversation_id
                         ))
 
+            # --------------------------------------------------
+            # SINGLE OUTPUT POLICY REVIEW
+            # --------------------------------------------------
+            # This is deliberately outside the retry loop. A generated
+            # output is reviewed once, after execution/goal verification
+            # has finished. Approval-required raises StopSuperAgentX and
+            # cannot fall through into another review attempt.
+            if _goal_result is not None and (
+                not verify_goal or _goal_result.is_goal_satisfied
+            ):
+                try:
+                    await self._review_output(
+                        query_instruction=query_instruction,
+                        goal_result=_goal_result,
+                        pipe_id=pipe_id,
+                        conversation_id=conversation_id,
+                        previous_agent_result=previous_agent_result,
+                        execution_id=execution_id,
+                    )
+                except StopSuperAgentX:
+                    # This signal represents a pending external approval.
+                    # Do not emit result-bearing completion callbacks from
+                    # finally; the DAG will checkpoint this exact result.
+                    output_approval_pending = True
+                    raise
+
+                # _review_output returns successfully only when the output
+                # is allowed (or no output policy is configured).
+                output_authorized = True
+
+                if storage:
+                    await storage.mark_agent_completed(
+                        pipe_id=pipe_id,
+                        agent_id=self.agent_id,
+                        agent_name=self.name,
+                        input_content=query_instruction,
+                        goal_result=_goal_result,
+                        status=COMPLETED
+                    )
+
+                if status_callback:
+                    await _maybe_await(status_callback(
+                        event="agent_iteration_complete",
+                        pipe_id=pipe_id,
+                        agent_id=self.agent_id,
+                        agent=self.name,
+                        retry=retry if 'retry' in locals() else 1,
+                        goal_result=_goal_result,
+                        conversation_id=conversation_id
+                    ))
+
+                if status_callback:
+                    await _maybe_await(status_callback(
+                        event="agent_goal_satisfied",
+                        pipe_id=pipe_id,
+                        agent_id=self.agent_id,
+                        agent=self.name,
+                        goal_result=_goal_result,
+                        conversation_id=conversation_id
+                    ))
+
             return _goal_result
 
-            # -----------------------------------
-            # CRITICAL: ALWAYS EXECUTE THIS
-            # -----------------------------------
         finally:
-            if status_callback:
+
+            # --------------------------------------------------
+            # EXECUTION COMPLETE CALLBACK
+            # --------------------------------------------------
+
+            if status_callback and output_authorized and not output_approval_pending:
                 try:
                     await _maybe_await(status_callback(
                         event="agent_execute_complete",
@@ -715,5 +991,10 @@ class Agent:
                         goal_result=_goal_result,
                         conversation_id=conversation_id
                     ))
+
                 except Exception as cb_ex:
-                    logger.error(f"Failed to send agent_execute_complete: {cb_ex}")
+                    logger.error(
+                        "Failed to send agent_execute_complete: %s",
+                        cb_ex,
+                    )
+

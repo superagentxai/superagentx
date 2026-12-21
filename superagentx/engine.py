@@ -109,6 +109,7 @@ class Engine:
             old_memory: list[dict] | None = None,
             conversation_id: str | None = None,
             storage: StorageAdapter | None = None,
+            execution_id: str | None = None,  # ADD THIS
             status_callback: StatusCallback | None = None,
             **kwargs
     ) -> list[typing.Any]:
@@ -159,7 +160,9 @@ class Engine:
         logger.debug(f"Chat Params: {chat_params.model_dump_json(exclude_none=True)}")
 
         # Get tool call suggestions from the LLM
-        messages = await self.llm.afunc_chat_completion(chat_completion_params=chat_params)
+        messages = await self.llm.afunc_chat_completion(chat_completion_params=chat_params,
+                                                        execution_id=execution_id,
+                                                        )
 
         # Telemetry Data
         if pipe_id and agent_id and storage:

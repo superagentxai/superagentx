@@ -4,11 +4,9 @@ import os
 from datetime import datetime, timezone
 from typing import List, Callable
 
-import httpx
 from openai import OpenAI, AzureOpenAI, AsyncOpenAI, AsyncAzureOpenAI
 from openai.types.chat import ChatCompletion
 
-from superagentx.exceptions import InvalidType
 from superagentx.llm.constants import (
     DEFAULT_OPENAI_EMBED,
     DEFAULT_BEDROCK_EMBED,
@@ -21,12 +19,11 @@ from superagentx.llm.models import ChatCompletionParams
 from superagentx.llm.openai import OpenAIClient
 from superagentx.llm.types.base import LLMModelConfig
 from superagentx.llm.types.response import Message, Tool
+from superagentx.policy import policy_client
 from superagentx.utils.helper import iter_to_aiter, sync_to_async
 from superagentx.utils.llm_config import LLMType
 
-
 logger = logging.getLogger(__name__)
-
 
 _retries = 5
 
@@ -54,10 +51,10 @@ class LLMClient:
     """
 
     def __init__(
-        self,
-        *,
-        llm_config: dict,
-        **kwargs
+            self,
+            *,
+            llm_config: dict,
+            **kwargs
     ):
         self.llm_config = llm_config
 
@@ -74,13 +71,18 @@ class LLMClient:
         match self.llm_config_model.llm_type:
 
             case (
-                LLMType.OPENAI_CLIENT
-                | LLMType.ANTHROPIC_CLIENT
-                | LLMType.DEEPSEEK
-                | LLMType.ROUTEWAY
-                | LLMType.CUSTOM
+            LLMType.OPENAI_CLIENT
+            | LLMType.ANTHROPIC_CLIENT
+            | LLMType.DEEPSEEK
+            | LLMType.ROUTEWAY
+            | LLMType.CUSTOM
             ):
                 self.client = self._init_openai_cli()
+
+            case LLMType.SUPERAGENTX_GATEWAY:
+                self.llm_config = llm_config
+                self.async_mode = True
+                self.client = policy_client
 
             case LLMType.AZURE_OPENAI_CLIENT:
                 self.client = self._init_azure_openai_cli()
@@ -135,22 +137,22 @@ class LLMClient:
         if llm_type == LLMType.CUSTOM:
 
             base_url = (
-                self.llm_config_model.base_url
-                or os.getenv("CUSTOM_LLM_BASE_URL")
+                    self.llm_config_model.base_url
+                    or os.getenv("CUSTOM_LLM_BASE_URL")
             )
 
             api_key = (
-                self.llm_config_model.api_key
-                or os.getenv("CUSTOM_LLM_API_KEY")
+                    self.llm_config_model.api_key
+                    or os.getenv("CUSTOM_LLM_API_KEY")
             )
 
             client_secret = (
-                getattr(
-                    self.llm_config_model,
-                    "client_secret",
-                    None
-                )
-                or os.getenv("CUSTOM_LLM_CLIENT_SECRET")
+                    getattr(
+                        self.llm_config_model,
+                        "client_secret",
+                        None
+                    )
+                    or os.getenv("CUSTOM_LLM_CLIENT_SECRET")
             )
 
             if not base_url:
@@ -182,8 +184,8 @@ class LLMClient:
                 client=None,
                 model=self.llm_config_model.model,
                 embed_model=(
-                    embed_model
-                    or DEFAULT_OPENAI_EMBED
+                        embed_model
+                        or DEFAULT_OPENAI_EMBED
                 ),
                 llm_type=LLMType.CUSTOM,
                 base_url=base_url,
@@ -209,15 +211,14 @@ class LLMClient:
         # ---------------------------------------------------------
 
         if llm_type == LLMType.ANTHROPIC_CLIENT:
-
             base_url = (
-                self.llm_config_model.base_url
-                or _anthropic_base_url
+                    self.llm_config_model.base_url
+                    or _anthropic_base_url
             )
 
             api_key = (
-                self.llm_config_model.api_key
-                or os.getenv("ANTHROPIC_API_KEY")
+                    self.llm_config_model.api_key
+                    or os.getenv("ANTHROPIC_API_KEY")
             )
 
         # ---------------------------------------------------------
@@ -225,15 +226,14 @@ class LLMClient:
         # ---------------------------------------------------------
 
         if llm_type == LLMType.DEEPSEEK:
-
             base_url = (
-                self.llm_config_model.base_url
-                or _deepseek_base_url
+                    self.llm_config_model.base_url
+                    or _deepseek_base_url
             )
 
             api_key = (
-                self.llm_config_model.api_key
-                or os.getenv("DEEPSEEK_API_KEY")
+                    self.llm_config_model.api_key
+                    or os.getenv("DEEPSEEK_API_KEY")
             )
 
         # ---------------------------------------------------------
@@ -241,15 +241,14 @@ class LLMClient:
         # ---------------------------------------------------------
 
         if llm_type == LLMType.ROUTEWAY:
-
             base_url = (
-                self.llm_config_model.base_url
-                or _routeway_base_url
+                    self.llm_config_model.base_url
+                    or _routeway_base_url
             )
 
             api_key = (
-                self.llm_config_model.api_key
-                or os.getenv("Routeway_API_KEY")
+                    self.llm_config_model.api_key
+                    or os.getenv("Routeway_API_KEY")
             )
 
         # ---------------------------------------------------------
@@ -257,10 +256,9 @@ class LLMClient:
         # ---------------------------------------------------------
 
         if llm_type == LLMType.OPENAI_CLIENT:
-
             api_key = (
-                self.llm_config_model.api_key
-                or os.getenv("OPENAI_API_KEY")
+                    self.llm_config_model.api_key
+                    or os.getenv("OPENAI_API_KEY")
             )
 
         # ---------------------------------------------------------
@@ -280,8 +278,8 @@ class LLMClient:
             client=cli,
             model=self.llm_config_model.model,
             embed_model=(
-                embed_model
-                or DEFAULT_OPENAI_EMBED
+                    embed_model
+                    or DEFAULT_OPENAI_EMBED
             ),
             llm_type=llm_type,
         )
@@ -301,15 +299,15 @@ class LLMClient:
     # ============================================================
 
     def _init_gemini_cli(
-        self,
-        **kwargs
+            self,
+            **kwargs
     ):
 
         from superagentx.llm.gemini import GeminiClient
 
         api_key = (
-            self.llm_config_model.api_key
-            or os.getenv("GEMINI_API_KEY")
+                self.llm_config_model.api_key
+                or os.getenv("GEMINI_API_KEY")
         )
 
         from google import genai
@@ -326,8 +324,8 @@ class LLMClient:
             client=cli,
             model=self.llm_config_model.model,
             embed_model=(
-                embed_model
-                or DEFAULT_GEMINI_EMBED
+                    embed_model
+                    or DEFAULT_GEMINI_EMBED
             ),
         )
 
@@ -336,30 +334,30 @@ class LLMClient:
     # ============================================================
 
     def _init_azure_openai_cli(
-        self
+            self
     ) -> OpenAIClient:
 
         api_key = (
-            self.llm_config_model.api_key
-            or os.getenv("AZURE_OPENAI_API_KEY")
-            or os.getenv("AZURE_API_KEY")
+                self.llm_config_model.api_key
+                or os.getenv("AZURE_OPENAI_API_KEY")
+                or os.getenv("AZURE_API_KEY")
         )
 
         base_url = (
-            self.llm_config_model.base_url
-            or os.getenv("AZURE_ENDPOINT")
-            or os.getenv("AZURE_API_BASE")
+                self.llm_config_model.base_url
+                or os.getenv("AZURE_ENDPOINT")
+                or os.getenv("AZURE_API_BASE")
         )
 
         azure_deployment = (
-            self.llm_config_model.model
-            or os.getenv("AZURE_DEPLOYMENT")
+                self.llm_config_model.model
+                or os.getenv("AZURE_DEPLOYMENT")
         )
 
         api_version = (
-            self.llm_config_model.api_version
-            or os.getenv("API_VERSION")
-            or os.getenv("AZURE_API_VERSION")
+                self.llm_config_model.api_version
+                or os.getenv("API_VERSION")
+                or os.getenv("AZURE_API_VERSION")
         )
 
         client_class = (
@@ -386,8 +384,8 @@ class LLMClient:
     # ============================================================
 
     def _init_bedrock_cli(
-        self,
-        **kwargs
+            self,
+            **kwargs
     ):
 
         import boto3
@@ -395,9 +393,9 @@ class LLMClient:
         from superagentx.llm.bedrock import BedrockClient
 
         aws_region = (
-            kwargs.get("aws_region", None)
-            or os.getenv("AWS_REGION")
-            or os.getenv("AWS_REGION_NAME")
+                kwargs.get("aws_region", None)
+                or os.getenv("AWS_REGION")
+                or os.getenv("AWS_REGION_NAME")
         )
 
         if not aws_region:
@@ -406,15 +404,15 @@ class LLMClient:
             )
 
         aws_access_key = (
-            kwargs.get("aws_access_key", None)
-            or os.getenv("AWS_ACCESS_KEY")
-            or os.getenv("AWS_ACCESS_KEY_ID")
+                kwargs.get("aws_access_key", None)
+                or os.getenv("AWS_ACCESS_KEY")
+                or os.getenv("AWS_ACCESS_KEY_ID")
         )
 
         aws_secret_key = (
-            kwargs.get("aws_secret_key", None)
-            or os.getenv("AWS_SECRET_KEY")
-            or os.getenv("AWS_SECRET_ACCESS_KEY")
+                kwargs.get("aws_secret_key", None)
+                or os.getenv("AWS_SECRET_KEY")
+                or os.getenv("AWS_SECRET_ACCESS_KEY")
         )
 
         bedrock_config = Config(
@@ -517,9 +515,9 @@ class LLMClient:
     # ============================================================
 
     def chat_completion(
-        self,
-        *,
-        chat_completion_params: ChatCompletionParams
+            self,
+            *,
+            chat_completion_params: ChatCompletionParams
     ) -> ChatCompletion:
 
         return self.client.chat_completion(
@@ -531,20 +529,27 @@ class LLMClient:
     # ============================================================
 
     async def achat_completion(
-        self,
-        *,
-        chat_completion_params: ChatCompletionParams
+            self,
+            *,
+            chat_completion_params: ChatCompletionParams,
+            execution_id: str | None = None,
     ) -> ChatCompletion:
 
-        if self.async_mode:
+        if self.llm_config_model.llm_type == LLMType.SUPERAGENTX_GATEWAY:
+            return await self.client.chat_completion(
+                chat_completion_params=chat_completion_params,
+                llm_config=self.llm_config,
+                execution_id=execution_id,
+            )
 
+        if self.async_mode:
             return await self.client.achat_completion(
                 chat_completion_params=chat_completion_params
             )
 
         return await sync_to_async(
             self.client.chat_completion,
-            chat_completion_params=chat_completion_params
+            chat_completion_params=chat_completion_params,
         )
 
     # ============================================================
@@ -552,9 +557,9 @@ class LLMClient:
     # ============================================================
 
     async def get_tool_json(
-        self,
-        *,
-        func: Callable
+            self,
+            *,
+            func: Callable
     ) -> dict:
 
         return await self.client.get_tool_json(
@@ -566,10 +571,10 @@ class LLMClient:
     # ============================================================
 
     def embed(
-        self,
-        *,
-        text: str,
-        **kwargs
+            self,
+            *,
+            text: str,
+            **kwargs
     ):
 
         return self.client.embed(
@@ -582,14 +587,13 @@ class LLMClient:
     # ============================================================
 
     async def aembed(
-        self,
-        *,
-        text: str,
-        **kwargs
+            self,
+            *,
+            text: str,
+            **kwargs
     ):
 
         if self.async_mode:
-
             return await self.client.aembed(
                 text,
                 **kwargs
@@ -606,9 +610,10 @@ class LLMClient:
     # ============================================================
 
     async def afunc_chat_completion(
-        self,
-        *,
-        chat_completion_params: ChatCompletionParams
+            self,
+            *,
+            chat_completion_params: ChatCompletionParams,
+            execution_id: str | None = None,
     ) -> List[Message]:
 
         stream = bool(
@@ -617,7 +622,6 @@ class LLMClient:
 
         # Most models don't support streaming with tool use
         if stream:
-
             logger.warning(
                 "Streaming is not currently supported, "
                 "streaming will be disabled."
@@ -625,12 +629,22 @@ class LLMClient:
 
             chat_completion_params.stream = False
 
-        if self.async_mode:
+        # Governance Gateway uses PolicyClient, whose async entry point is
+        # chat_completion() (not achat_completion()). Keep the workflow
+        # execution_id on this route so the SDK can forward it to the Gateway.
+        if self.llm_config_model.llm_type == LLMType.SUPERAGENTX_GATEWAY:
 
-            response: ChatCompletion = (
-                await self.client.achat_completion(
-                    chat_completion_params=chat_completion_params
-                )
+            response: ChatCompletion = await self.client.chat_completion(
+                chat_completion_params=chat_completion_params,
+                llm_config=self.llm_config,
+                execution_id=execution_id,
+            )
+
+        elif self.async_mode:
+
+            # Other async LLM clients do not necessarily accept execution_id.
+            response: ChatCompletion = await self.client.achat_completion(
+                chat_completion_params=chat_completion_params
             )
 
         else:
@@ -645,13 +659,12 @@ class LLMClient:
         if response:
 
             async for choice in iter_to_aiter(
-                response.choices
+                    response.choices
             ):
 
                 tool_calls_data = []
 
                 if choice.message.tool_calls:
-
                     tool_calls_data = [
                         Tool(
                             tool_type=tool_call.type,
@@ -683,8 +696,8 @@ class LLMClient:
                         model=response.model,
                         content=msg.content,
                         tool_calls=(
-                            tool_calls_data
-                            or None
+                                tool_calls_data
+                                or None
                         ),
                         completion_tokens=(
                             usage.completion_tokens
@@ -704,7 +717,7 @@ class LLMClient:
                         reasoning_tokens=(
                             details.reasoning_tokens
                             if details
-                            and hasattr(
+                               and hasattr(
                                 details,
                                 "reasoning_tokens"
                             )
@@ -724,8 +737,8 @@ class LLMClient:
     # ============================================================
 
     def count_tokens(
-        self,
-        chat_completion_params: ChatCompletionParams
+            self,
+            chat_completion_params: ChatCompletionParams
     ):
 
         return self.client.count_tokens(
@@ -737,12 +750,11 @@ class LLMClient:
     # ============================================================
 
     async def account_tokens(
-        self,
-        chat_completion_params: ChatCompletionParams
+            self,
+            chat_completion_params: ChatCompletionParams
     ):
 
         if self.async_mode:
-
             return await self.client.account_tokens(
                 chat_completion_params=chat_completion_params
             )

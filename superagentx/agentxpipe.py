@@ -2,7 +2,7 @@ import asyncio
 import logging
 import os
 import uuid
-from typing import Literal, Any, Optional
+from typing import Literal, Any
 
 import yaml
 
@@ -35,7 +35,6 @@ class AgentXPipe:
             stop_if_goal_not_satisfied: bool = False,
             workflow_store: bool = False,
             stop_on_node_failure: bool = True,
-            platform_url: Optional[str] = None
     ):
         """
         Initializes a new instance of the class with specified parameters.
@@ -78,7 +77,6 @@ class AgentXPipe:
         self.storage = None
         self.stop_if_goal_not_satisfied = stop_if_goal_not_satisfied
         self.stop_on_node_failure = stop_on_node_failure
-        self.platform_url = platform_url or os.getenv("PLATFORM_URL")
         self.dag_engine: AgentXDag | None = None
 
         logger.debug(
@@ -182,7 +180,7 @@ class AgentXPipe:
 
     async def retrieve_memory(
             self,
-            query_instruction: str,
+            query_instruction: Any,
             conversation_id: str | None = None
     ) -> list[dict]:
         """
@@ -215,10 +213,11 @@ class AgentXPipe:
 
     async def _flow(
             self,
-            query_instruction: str,
+            query_instruction: Any,
             verify_goal: bool = True,
             conversation_id: str | None = None,
-            status_callback: StatusCallback | None = None
+            status_callback: StatusCallback | None = None,
+            execution_id: str | None = None,
     ):
         trigger_break = False
         results: list[GoalResult] = []
@@ -310,7 +309,8 @@ class AgentXPipe:
                                     stop_if_goal_not_satisfied=self.stop_if_goal_not_satisfied,
                                     conversation_id=conversation_id,
                                     storage=self.storage,
-                                    status_callback=status_callback
+                                    status_callback=status_callback,
+                                    execution_id=execution_id,
                                 )
                                 for agent in agents_list
                             ],
@@ -375,7 +375,8 @@ class AgentXPipe:
                             stop_if_goal_not_satisfied=self.stop_if_goal_not_satisfied,
                             conversation_id=conversation_id,
                             storage=self.storage,
-                            status_callback=status_callback
+                            status_callback=status_callback,
+                            execution_id=execution_id,
                         )
                         if res:
                             results.append(res)
@@ -455,9 +456,10 @@ class AgentXPipe:
     async def flow(
             self,
             *,
-            query_instruction: str = None,
+            query_instruction: Any = None,
             pre_result: list | None = None,
             run_id: str | None = None,
+            execution_id: str | None = None,
             verify_goal: bool = False,
             conversation_id: str | None = None,
             status_callback: StatusCallback | None = None
@@ -584,6 +586,7 @@ class AgentXPipe:
 
         checkpoint = await self.dag_engine.execute(
             run_id=run_id,
+            execution_id=execution_id,
             verify_goal=verify_goal,
             conversation_id=conversation_id,
             initial_ctx={
@@ -629,6 +632,7 @@ class AgentXPipe:
     async def resume(
             self,
             run_id: str,
+            execution_id: str | None = None,
             *,
             checkpoint: dict,
             conversation_id: str | None = None,
@@ -642,6 +646,7 @@ class AgentXPipe:
         return await self.dag_engine.resume(
             run_id=run_id,
             checkpoint=checkpoint,
+            execution_id=execution_id,
             conversation_id=conversation_id,
             status_callback=status_callback,
         )
