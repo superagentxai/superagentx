@@ -220,6 +220,17 @@ class Agent:
         else:
             query_instruction_text = str(query_instruction)
 
+
+        #Convert structured query into JSON string for LLM prompt
+        if isinstance(query_instruction, (dict, list)):
+            query_instruction_text = json.dumps(
+                query_instruction,
+                ensure_ascii=False,
+                default=str
+            )
+        else:
+            query_instruction_text = str(query_instruction)
+
         prompt_message = await self.prompt_template.get_messages(
             input_prompt=_GOAL_PROMPT_TEMPLATE,
             goal=self.goal,
