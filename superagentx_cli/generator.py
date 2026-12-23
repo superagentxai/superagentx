@@ -5,7 +5,7 @@ import re
 from typing import List, Optional, Any
 
 from jinja2 import Environment
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 
 # ==========================================================
@@ -111,10 +111,92 @@ class AgentConfig(BaseModel):
     capabilities: list[str] | None = None
     engines: List[Any] | None = None
     output_format: str | None = None
-    policies: list[dict] | None = None
-    human_approval: bool = False
+
+    # Normalized policy identifiers passed to Agent.
+    policy_ids: list[str] | None = None
+    policy_group_ids: list[str] | None = None
+
+    # human_approval: bool = False
     agents_config: dict | None = None
     max_retry: int = 5
+
+    @model_validator(mode="before")
+    @classmethod
+    def extract_policy_identifiers(cls, values):
+        """
+        Convert incoming policy objects into ID lists.
+
+        Supports:
+            policies: [{"policyId": "...", "enabled": true}]
+            policyGroups: [{"policyGroupId": "...", "enabled": true}]
+
+        Also supports snake_case keys after dict_to_snake().
+        Explicit policy_ids / policy_group_ids take precedence.
+        """
+
+        if not isinstance(values, dict):
+            return values
+
+        values = dict(values)
+
+        # Accept both camelCase and snake_case collection names.
+        policies = values.pop("policies", None) or []
+        policy_groups = (
+            values.pop("policyGroups", None)
+            or values.pop("policy_groups", None)
+            or []
+        )
+
+        def extract_ids(items, camel_key, snake_key):
+            identifiers = []
+
+            for item in items:
+                if isinstance(item, BaseModel):
+                    item = item.model_dump()
+
+                if not isinstance(item, dict):
+                    continue
+
+                identifier = item.get(camel_key) or item.get(snake_key)
+                enabled = item.get("enabled", True)
+
+                if enabled and identifier:
+                    identifiers.append(str(identifier))
+
+            # Preserve order while removing duplicates.
+            return list(dict.fromkeys(identifiers))
+
+        # Explicit normalized fields take precedence when supplied.
+        if values.get("policy_ids") is None:
+            policy_ids = extract_ids(
+                policies,
+                "policyId",
+                "policy_id",
+            )
+        else:
+            policy_ids = [
+                str(item)
+                for item in values["policy_ids"]
+                if item
+            ]
+
+        if values.get("policy_group_ids") is None:
+            policy_group_ids = extract_ids(
+                policy_groups,
+                "policyGroupId",
+                "policy_group_id",
+            )
+        else:
+            policy_group_ids = [
+                str(item)
+                for item in values["policy_group_ids"]
+                if item
+            ]
+
+        values["policy_ids"] = policy_ids or None
+        values["policy_group_ids"] = policy_group_ids or None
+
+        return values
 
 class RouterConfig(BaseModel):
     mode: str
@@ -226,7 +308,37 @@ class SuperAgentXCompiler:
             model = llm_config_copy.get("model", "")
             api_key = llm_config_copy.get("api_key") or llm_config_copy.get("apiKey")
 
-            provider = self.detect_provider(llm.title, str(llm_type), str(model))
+            # Detect SuperagentX Gateway using llm_type.
+            is_gateway = str(llm_type).lower() in {
+                "superagentx-gateway",
+                "superagentx_gateway",
+            }
+
+            if is_gateway:
+                # Do not detect the gateway as a direct LLM provider.
+                provider = None
+
+                # Remove gateway metadata from generated runtime config.
+                for key in (
+                        "gateway_id",
+                        "gatewayId",
+                        "gateway_name",
+                        "gatewayName",
+                        "gateway_token",
+                        "gatewayToken"
+                ):
+                    llm_config_copy.pop(key, None)
+
+                # Read Gateway token from environment variable.
+                llm_config_copy["api_key"] = (
+                    'os.getenv("SUPERAGENTX_GATEWAY_TOKEN")'
+                )
+
+                if "import os" not in self.imports:
+                    self.imports.append("import os")
+
+            else:
+                provider = self.detect_provider(llm.title, str(llm_type), str(model))
 
             if provider and api_key:
                 env_name = f"{provider}_API_KEY"
@@ -405,9 +517,9 @@ class SuperAgentXCompiler:
         agent_id={repr(agent.agent_id)},
         name={repr(agent.name)},
         capabilities={repr(agent.capabilities)},
-        policies={repr(agent.policies)},      # <-- NEW.
+        policy_ids={repr(agent.policy_ids)},
+        policy_group_ids={repr(agent.policy_group_ids)},      
         description={repr(agent.description)},
-        human_approval={repr(agent.human_approval)},
         output_format={repr(agent.output_format)},
         max_retry={agent.max_retry}
     )

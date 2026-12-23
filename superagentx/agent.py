@@ -73,7 +73,7 @@ class Agent:
             policy_group_ids: list[str] | None = None,
             description: str | None = None,
             engines: list[
-                         Engine | BrowserEngine | TaskEngine | list[Engine | BrowserEngine | TaskEngine]] | None = None,
+            Engine | BrowserEngine | TaskEngine | list[Engine | BrowserEngine | TaskEngine]] | None = None,
             tool: BaseHandler | None = None,
             tool_args: dict[str, Any] | None = None,
             output_format: str | None = None,
@@ -211,17 +211,6 @@ class Agent:
             )
 
         # Convert structured query into JSON string for LLM prompt
-        if isinstance(query_instruction, (dict, list)):
-            query_instruction_text = json.dumps(
-                query_instruction,
-                ensure_ascii=False,
-                default=str
-            )
-        else:
-            query_instruction_text = str(query_instruction)
-
-
-        #Convert structured query into JSON string for LLM prompt
         if isinstance(query_instruction, (dict, list)):
             query_instruction_text = json.dumps(
                 query_instruction,
