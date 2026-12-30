@@ -71,6 +71,7 @@ class Agent:
             policies: list[str] | None = None,
             policy_ids: list[str] | None = None,
             policy_group_ids: list[str] | None = None,
+            enable_output_review: bool = True,
             description: str | None = None,
             engines: list[
             Engine | BrowserEngine | TaskEngine | list[Engine | BrowserEngine | TaskEngine]] | None = None,
@@ -143,7 +144,9 @@ class Agent:
         self.policies = policies or []
         self.policy_ids = policy_ids or []
         self.policy_group_ids = policy_group_ids or []
-
+        self.enable_output_review = (
+            True if enable_output_review is None else enable_output_review
+        )
         if self.return_engine_result:
             self.engine_result_format = """{{ reason: Set the reason for result, is_goal_satisfied: 'True' if result 
             satisfied based on the given goal. Otherwise set as 'False'. Set only 'True' or 'False' boolean. }}"""
@@ -616,13 +619,8 @@ class Agent:
         # The Gateway's explicit `allowed` field is authoritative.
         # An explicit allow takes precedence over an inconsistent
         # approval flag.
-        if allowed is True:
-            return decision
-
+        # Approval takes precedence over an inconsistent allow flag.
         if approval_required or decision_name == APPROVE:
-            # Console approval has been removed. The DAG/Controller must
-            # convert this state into an external approval checkpoint.
-            # Fail closed so an unapproved output is never returned.
             waiting_result = GoalResult(
                 name=self.name,
                 agent_id=self.agent_id,
@@ -632,6 +630,7 @@ class Agent:
                 is_goal_satisfied=goal_result.is_goal_satisfied,
                 approved_status=WAITING,
             )
+
             raise StopSuperAgentX(
                 message=(
                     "Agent output requires external governance approval. "
@@ -642,13 +641,18 @@ class Agent:
                 goal_result=waiting_result,
             )
 
+        if allowed is True:
+            return decision
+
         if allowed is False or decision_name == DENY:
             raise PermissionError(
                 reason or "Agent output denied by governance policy."
             )
 
-        return decision
-
+        raise PermissionError(
+            "Agent output review returned an unknown governance decision. "
+            "Output is blocked for safety."
+        )
 
     @agent_span
     async def execute(
@@ -923,18 +927,17 @@ class Agent:
                 not verify_goal or _goal_result.is_goal_satisfied
             ):
                 try:
-                    await self._review_output(
-                        query_instruction=query_instruction,
-                        goal_result=_goal_result,
-                        pipe_id=pipe_id,
-                        conversation_id=conversation_id,
-                        previous_agent_result=previous_agent_result,
-                        execution_id=execution_id,
-                    )
+                    if self.enable_output_review:
+                        await self._review_output(
+                            query_instruction=query_instruction,
+                            goal_result=_goal_result,
+                            pipe_id=pipe_id,
+                            conversation_id=conversation_id,
+                            previous_agent_result=previous_agent_result,
+                            execution_id=execution_id,
+                        )
+
                 except StopSuperAgentX:
-                    # This signal represents a pending external approval.
-                    # Do not emit result-bearing completion callbacks from
-                    # finally; the DAG will checkpoint this exact result.
                     output_approval_pending = True
                     raise
 

@@ -115,6 +115,7 @@ class AgentConfig(BaseModel):
     # Normalized policy identifiers passed to Agent.
     policy_ids: list[str] | None = None
     policy_group_ids: list[str] | None = None
+    enable_output_review: bool = True
 
     # human_approval: bool = False
     agents_config: dict | None = None
@@ -518,7 +519,8 @@ class SuperAgentXCompiler:
         name={repr(agent.name)},
         capabilities={repr(agent.capabilities)},
         policy_ids={repr(agent.policy_ids)},
-        policy_group_ids={repr(agent.policy_group_ids)},      
+        policy_group_ids={repr(agent.policy_group_ids)},
+        enable_output_review={agent.enable_output_review},      
         description={repr(agent.description)},
         output_format={repr(agent.output_format)},
         max_retry={agent.max_retry}
